@@ -14,6 +14,9 @@ struct RivuletiOSApp: App {
 
     init() {
         HostPlatform.installUIKit()
+        AetherPlayer.discardsKeptCacheInBackground()
+        // Before PlexSession.init touches MusicQueue.
+        MusicHost.installIOS()
         ClientHost.offline = IOSOfflineHost()
         ClientHost.prefetchImage = { _ = await IOSArtworkCache.shared.image(for: $0) }
         #if DEBUG

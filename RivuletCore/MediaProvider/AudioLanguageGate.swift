@@ -43,6 +43,14 @@ enum AudioLanguageGate {
         await filter(items, language: language)
     }
 
+    /// `filter` for the movies and shows among `items`; anything else (a favorite album) stays, in place.
+    static func filterVideo(_ items: [MediaItem]) async -> [MediaItem] {
+        let video = items.filter { $0.kind == .movie || $0.kind == .show }
+        guard !video.isEmpty else { return items }
+        let kept = Set(await filter(video).map(\.ref))
+        return items.filter { ($0.kind != .movie && $0.kind != .show) || kept.contains($0.ref) }
+    }
+
     /// `filter` for a given language (nil keeps everything).
     static func filter(
         _ items: [MediaItem],

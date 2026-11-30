@@ -44,14 +44,21 @@ final class MusicQueue: ObservableObject {
     // MARK: - Published State
 
     @Published var currentTrack: MusicTrack? {
-        didSet { if currentTrack?.ref != oldValue?.ref { loadLyrics() } }
+        didSet {
+            if currentTrack?.ref != oldValue?.ref { loadLyrics() }
+            revalidatePrepared()
+        }
     }
-    @Published var queue: [MusicTrack] = []
+    @Published var queue: [MusicTrack] = [] {
+        didSet { revalidatePrepared() }
+    }
     @Published var history: [MusicTrack] = []
     @Published var playbackState: MusicPlaybackState = .idle
     @Published var currentTime: TimeInterval = 0
     @Published var duration: TimeInterval = 0
-    @Published var repeatMode: MusicRepeatMode = .off
+    @Published var repeatMode: MusicRepeatMode = .off {
+        didSet { revalidatePrepared() }
+    }
     @Published var isShuffled: Bool = false
     /// Lyrics are fetched only while this is true (Now Playing is the one reader).
     @Published var showNowPlaying: Bool = false {
@@ -92,13 +99,14 @@ final class MusicQueue: ObservableObject {
     func liveTVSessionBegan(_ owner: ObjectIdentifier) {
         liveTVSessions.insert(owner)
         if playbackState == .playing { pause() }  // A channel does not play over a song.
+        timeline.stop(at: currentTime)
     }
 
     func liveTVSessionEnded(_ owner: ObjectIdentifier) { liveTVSessions.remove(owner) }
 
     // MARK: - Private State
 
-    private let player = MusicPlayer()
+    private let player: MusicPlayer
     private let nowPlayingBridge = MusicNowPlayingBridge()
     private var cancellables = Set<AnyCancellable>()
     private var originalQueue: [MusicTrack] = []
@@ -109,10 +117,26 @@ final class MusicQueue: ObservableObject {
     private var musicRegistry: MusicProviderRegistry?
     /// The playing track's own play reports (Jellyfin). Nil sends Plex timeline reports.
     private var reporter: (any ProgressReporter)?
+    /// When the track reports to its server: the one rule every player follows.
+    private lazy var timeline = PlaybackTimeline(position: { [weak self] in self?.currentTime ?? 0 }) { [weak self] state, time in
+        self?.timelineReport(state, at: time) ?? { nil }
+    }
+    private let reportLedger = ProviderReportLedger()
+    /// The track the timeline reports for, and its session in the ledger. A new track starts both.
+    private var reportTrack: MusicTrack?
+    private var reportKey = UUID().uuidString
+    /// The track queued in the player behind the current one, with the reporter it plays under.
+    private var prepared: (track: MusicTrack, reporter: (any ProgressReporter)?)?
+    private var prepareTask: Task<Void, Never>?
+    /// A next track that could not join the player's queue (engine codec, no URL): it loads cold.
+    private var unpreparable: MediaItemRef?
 
     // MARK: - Initialization
 
-    private init() {
+    init(player: MusicPlayer? = nil) {
+        let player = player ?? MusicPlayer()
+        self.player = player
+        player.onAdvance = { [weak self] in self?.playerAdvanced() }
         bindPlayerState()
         observeVideoPlayback()
     }
@@ -125,9 +149,11 @@ final class MusicQueue: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.filmOwnsNowPlaying = true
-                // A film does not play over a song.
-                if self?.playbackState == .playing { self?.pause() }
+                guard let self else { return }
+                self.filmOwnsNowPlaying = true
+                // A film does not play over a song, and the song's session ends under it.
+                if self.playbackState == .playing { self.pause() }
+                self.timeline.stop(at: self.currentTime)
             }
         }
 
@@ -245,17 +271,44 @@ final class MusicQueue: ObservableObject {
     }
 
     func togglePlayPause() {
+        guard acceptsTransport() else { return }
         // During a scan the press means "play from here", whatever the state under it.
         if scanLevel != 0 { return play() }
-        if playbackState == .playing {
+        // The player's own state, not `playbackState`: that copy follows a main-queue hop
+        // later, so a second event in between read a resume as still paused, or the reverse.
+        if player.state == .playing {
             pause()
         } else {
             play()
         }
     }
 
+    /// The remote's Play and Pause commands, deduped with the toggle.
+    func remotePlay() {
+        guard acceptsTransport() else { return }
+        play()
+    }
+
+    func remotePause() {
+        guard acceptsTransport() else { return }
+        pause()
+    }
+
+    /// One Play/Pause press can reach the queue twice: as the Now Playing screen's press and as
+    /// an MPRemoteCommand. Video drops the second through `PlaybackInputCoordinator`; music had
+    /// nothing, so a resume could toggle straight back to pause and need a second press.
+    nonisolated static let transportDedupeWindow: TimeInterval = 0.35
+    private var lastTransportAt: TimeInterval = -.infinity
+    private func acceptsTransport() -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastTransportAt >= Self.transportDedupeWindow else { return false }
+        lastTransportAt = now
+        return true
+    }
+
     func stop() {
-        finishReport(at: currentTime)
+        endReport(at: currentTime)
+        dropPrepared()
         resetScan()
         player.stop()
         progressTimer?.invalidate()
@@ -269,28 +322,29 @@ final class MusicQueue: ObservableObject {
     /// Skip to the next track in the queue. A manual Next advances under
     /// Repeat One too; only a track that ends by itself repeats (`onTrackEnded`).
     func skipToNext() {
-        guard let current = currentTrack else { return }
+        guard currentTrack != nil else { return }
 
-        // Move current to history
-        history.append(current)
-
-        if let nextTrack = queue.first {
-            queue.removeFirst()
+        if let nextTrack = popNext() {
             currentTrack = nextTrack
             startPlayback(track: nextTrack)
-        } else if repeatMode == .all {
-            // Rebuild queue from history
-            queue = history
-            history = []
-            let firstTrack = queue.removeFirst()
-            currentTrack = firstTrack
-            startPlayback(track: firstTrack)
         } else {
             // Queue exhausted: nothing is left for Now Playing to show.
             currentTrack = nil
             stop()
             showNowPlaying = false
         }
+    }
+
+    /// Moves the current track to history and takes the next from the queue, which Repeat All
+    /// refills from history. Nil at the end.
+    private func popNext() -> MusicTrack? {
+        guard let current = currentTrack else { return nil }
+        history.append(current)
+        if !queue.isEmpty { return queue.removeFirst() }
+        guard repeatMode == .all else { return nil }
+        queue = history
+        history = []
+        return queue.removeFirst()
     }
 
     static let restartThreshold: TimeInterval = 4
@@ -476,7 +530,9 @@ final class MusicQueue: ObservableObject {
     // MARK: - Private Helpers
 
     private func startPlayback(track: MusicTrack) {
-        finishReport(at: currentTime)
+        endReport(at: currentTime)
+        dropPrepared()
+        unpreparable = nil
         resetScan()
         playbackState = .loading
 
@@ -510,7 +566,9 @@ final class MusicQueue: ObservableObject {
                 player.load(url: url, headers: [:], useEngine: MusicCodecPolicy.needsEngine(codec: track.audioCodec),
                             gainDB: MusicAudioProcessor.levelsLoudness ? stream.normalizationGainDB : nil)
                 reporter = provider.progressReporter(for: track.ref, stream: stream)
-                if let reporter { Task { try? await reporter.start(position: 0) } }
+                reportTrack = track
+                reportKey = UUID().uuidString
+                timeline.begin()
 
                 // Update Now Playing
                 nowPlayingBridge.update(
@@ -523,7 +581,7 @@ final class MusicQueue: ObservableObject {
                 )
 
                 // Start progress reporting
-                startProgressTimer(trackRef: track.ref, durationSec: track.duration)
+                startProgressTimer(durationSec: track.duration)
             } catch {
                 print("[MusicQueue] resolveStream failed: \(error)")
                 playbackState = .idle
@@ -558,12 +616,15 @@ final class MusicQueue: ObservableObject {
                 case .loading: self.playbackState = .loading
                 case .playing:
                     self.playbackState = .playing
+                    if !self.videoOwnsNowPlaying { self.timeline.transportChanged(.playing) }
                     // Take back next/previous from the video player, which turns
                     // them off while it owns the command center. A resume after a
                     // film starts no new track, so claiming only on track change
                     // left them dead.
                     if !self.videoOwnsNowPlaying { self.nowPlayingBridge.claimRemoteCommands() }
-                case .paused: self.playbackState = .paused
+                case .paused:
+                    self.playbackState = .paused
+                    if !self.videoOwnsNowPlaying { self.timeline.transportChanged(.paused) }
                 case .ended: self.onTrackEnded()
                 }
             }
@@ -573,7 +634,12 @@ final class MusicQueue: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] time in
                 // A scan owns the clock while it runs.
-                if self?.scanLevel == 0 { self?.currentTime = time }
+                guard let self, self.scanLevel == 0 else { return }
+                // Not a tick the player has since replaced (a hand-off resets it to 0).
+                guard time == self.player.currentTime else { return }
+                self.currentTime = time
+                if !self.videoOwnsNowPlaying { self.timeline.tick(time) }
+                self.prepareNextIfDue()
             }
             .store(in: &cancellables)
 
@@ -586,15 +652,28 @@ final class MusicQueue: ObservableObject {
     }
 
     private func onTrackEnded() {
-        // Mark as watched
-        if reporter != nil {
-            finishReport(at: max(duration, currentTrack?.duration ?? 0))
-        } else if let ref = currentTrack?.ref {
+        prepared = nil
+        finishTrack()
+        loadFollowingTrack()
+    }
+
+    /// Ends the finished track's report. Plex counts a finished track from its timeline; a scrobble
+    /// on top counted it twice.
+    private func finishTrack() {
+        let end = max(duration, currentTrack?.duration ?? 0)
+        let isPlex = reporter == nil, track = reportTrack
+        let stopped = endReport(at: end)
+        if isPlex, let track {
             Task {
-                await PlexProgressReporter.shared.markAsWatched(ratingKey: ref.itemID)
+                await stopped?.value
+                await PlexProgressReporter.shared.markAsWatched(ratingKey: track.ref.itemID,
+                                                                playsBefore: track.userState.playCount)
             }
         }
+    }
 
+    /// The cold path: a track that ended by itself with nothing queued behind it.
+    private func loadFollowingTrack() {
         if repeatMode == .one, let current = currentTrack {
             // The queue player drops an item that ends, so a seek to zero has
             // nothing to play: load the track again.
@@ -604,43 +683,137 @@ final class MusicQueue: ObservableObject {
         }
     }
 
-    private func startProgressTimer(trackRef: MediaItemRef, durationSec: TimeInterval) {
+    // MARK: - Gapless
+
+    /// Resolves the next track and queues it in the player once the current one is within
+    /// `MusicGapless.leadTime` of its end. Returns the task for tests.
+    @discardableResult
+    func prepareNextIfDue() -> Task<Void, Never>? {
+        guard prepared == nil, prepareTask == nil, scanLevel == 0, !videoOwnsNowPlaying,
+              playbackState == .playing || playbackState == .paused,
+              player.canEnqueue, MusicGapless.isDue(currentTime: currentTime, duration: duration),
+              let current = currentTrack,
+              let next = MusicGapless.upcoming(current: current, queue: queue, history: history, repeatMode: repeatMode),
+              next.ref != unpreparable else { return nil }
+        guard MusicGapless.canJoinQueue(next) else {
+            unpreparable = next.ref
+            return nil
+        }
+        let task = Task { @MainActor in
+            await prepare(next, after: current)
+            if !Task.isCancelled { prepareTask = nil }
+        }
+        prepareTask = task
+        return task
+    }
+
+    private func prepare(_ next: MusicTrack, after current: MusicTrack) async {
+        guard let provider = musicRegistry?.provider(for: next.ref.providerID),
+              let stream = try? await provider.resolveStream(for: next.ref) else {
+            if !Task.isCancelled { unpreparable = next.ref }
+            return
+        }
+        // Skipped, edited or stopped while this resolved, or a film began: the answer is stale.
+        guard !Task.isCancelled, !videoOwnsNowPlaying, currentTrack?.ref == current.ref,
+              MusicGapless.upcoming(current: currentTrack, queue: queue, history: history, repeatMode: repeatMode)?.ref == next.ref
+        else { return }
+        guard let url = stream.source.streamURL,
+              player.enqueueNext(url: url, headers: [:],
+                                 gainDB: MusicAudioProcessor.levelsLoudness ? stream.normalizationGainDB : nil)
+        else {
+            unpreparable = next.ref
+            return
+        }
+        prepared = (next, provider.progressReporter(for: next.ref, stream: stream))
+    }
+
+    /// Drops the queued track when an edit changes what comes next.
+    private func revalidatePrepared() {
+        guard let prepared else { return }
+        let want = MusicGapless.upcoming(current: currentTrack, queue: queue, history: history, repeatMode: repeatMode)
+        if prepared.track.ref != want?.ref { dropPrepared() }
+    }
+
+    private func dropPrepared() {
+        prepareTask?.cancel()
+        prepareTask = nil
+        guard prepared != nil || player.hasEnqueued else { return }
+        prepared = nil
+        player.dropEnqueued()
+    }
+
+    /// The queue player moved onto the queued track: the track that was playing ended and the next began,
+    /// with no load in between. Reports, Now Playing and the queue follow it.
+    private func playerAdvanced() {
+        let next = prepared
+        prepared = nil
+        prepareTask?.cancel()
+        prepareTask = nil
+        unpreparable = nil
+        resetScan()
+        currentTime = 0
+        finishTrack()
+        // Nothing is queued, or an edit changed what follows during the hand-off: load what should play.
+        guard let next, next.track.ref == MusicGapless.upcoming(current: currentTrack, queue: queue, history: history, repeatMode: repeatMode)?.ref else {
+            return loadFollowingTrack()
+        }
+        if repeatMode != .one {
+            _ = popNext()
+            currentTrack = next.track
+        }
+        reporter = next.reporter
+        reportTrack = next.track
+        reportKey = UUID().uuidString
+        timeline.begin()
+        if !videoOwnsNowPlaying { timeline.transportChanged(.playing) }
+        nowPlayingBridge.update(track: next.track, queue: queue, history: history,
+                                isPlaying: true, currentTime: 0, duration: next.track.duration)
+        startProgressTimer(durationSec: next.track.duration)
+    }
+
+    private func startProgressTimer(durationSec: TimeInterval) {
         progressTimer?.invalidate()
 
         progressTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.playbackState == .playing || self.playbackState == .paused else { return }
-                let state = self.playbackState == .playing ? "playing" : "paused"
-                if let reporter = self.reporter {
-                    let time = self.currentTime
-                    if state == "playing" { await reporter.progress(position: time) } else { await reporter.paused(at: time) }
-                } else {
-                    await PlexProgressReporter.shared.reportProgress(
-                        ratingKey: trackRef.itemID,
-                        time: self.currentTime,
-                        duration: durationSec,
-                        state: state
-                    )
-                }
-
-                // Update Now Playing time, unless a video owns the entry
-                // (see `videoOwnsNowPlaying`).
-                if !self.videoOwnsNowPlaying {
-                    self.nowPlayingBridge.updateTime(
-                        currentTime: self.currentTime,
-                        duration: durationSec,
-                        isPlaying: self.playbackState == .playing
-                    )
-                }
+                // Now Playing's clock only; the server hears from `timeline`. A film owns the entry.
+                guard let self, !self.videoOwnsNowPlaying,
+                      self.playbackState == .playing || self.playbackState == .paused else { return }
+                self.nowPlayingBridge.updateTime(
+                    currentTime: self.currentTime,
+                    duration: durationSec,
+                    isPlaying: self.playbackState == .playing
+                )
             }
         }
     }
 
-    /// Ends the previous track's report before a new one starts or the queue stops.
-    private func finishReport(at position: TimeInterval) {
-        guard let reporter else { return }
-        self.reporter = nil
-        Task { await reporter.stopped(at: position) }
+    /// Ends the track's report before a new one starts or the queue stops.
+    @discardableResult
+    private func endReport(at position: TimeInterval) -> Task<Void, Never>? {
+        let stopped = timeline.stop(at: position)
+        reporter = nil
+        reportTrack = nil
+        return stopped
+    }
+
+    /// One report for the timeline, built for the track it reports now.
+    private func timelineReport(_ state: PlaybackTimeline.State, at time: TimeInterval) -> @MainActor () async -> String? {
+        guard let track = reportTrack else { return { nil } }
+        if let reporter {
+            let ledger = reportLedger, key = reportKey
+            // "stopped" through `report`, not `stop`: a song resumed after a film opens again.
+            let name = state == .paused ? "paused" : state == .stopped ? "stopped" : "playing"
+            return { await ledger.report(key, make: { reporter }, state: name, time: time); return nil }
+        }
+        let duration = track.duration
+        return {
+            let result = await PlexProgressReporter.shared.reportProgress(
+                ratingKey: track.ref.itemID, time: time, duration: duration,
+                state: state.rawValue, forceReport: state == .stopped)
+            if case .sent(let termination) = result { return termination }
+            return nil
+        }
     }
 
     private func restoreOriginalOrder() {

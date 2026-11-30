@@ -776,11 +776,13 @@ class PlexNetworkManager: NSObject, @unchecked Sendable {
             && URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains { $0.name == "guid" } == true
     }
 
-    /// Every owned library item among `guids` (plex:// guids; the server indexes no external ones),
-    /// in one request: `/library/all` reads a comma list as any-of.
+    /// Every owned library item among `guids`, in one request: `/library/all` reads a comma list as any-of.
+    /// The server matches only plex:// guids, but with `includeGuids` it returns each item's external ids,
+    /// so a caller can tell which TMDB title an item is (Discover).
     func findByGuids(serverURL: String, authToken: String, guids: [String]) async throws -> [PlexMetadata] {
         guard !guids.isEmpty, var components = URLComponents(string: "\(serverURL)/library/all") else { return [] }
-        components.queryItems = [URLQueryItem(name: "guid", value: guids.joined(separator: ","))]
+        components.queryItems = [URLQueryItem(name: "guid", value: guids.joined(separator: ",")),
+                                 URLQueryItem(name: "includeGuids", value: "1")]
         guard let url = components.url else { throw PlexAPIError.invalidURL }
         let container: PlexMediaContainerWrapper = try await request(url, headers: plexHeaders(authToken: authToken))
         return container.MediaContainer.Metadata ?? []
@@ -2337,6 +2339,8 @@ class PlexNetworkManager: NSObject, @unchecked Sendable {
             URLQueryItem(name: "X-Plex-Client-Profile-Name", value: "Generic"),
             URLQueryItem(name: "X-Plex-Client-Profile-Extra", value: [
                 "add-direct-play-profile(type=videoProfile&protocol=http&container=*&videoCodec=*&audioCodec=*&subtitleCodec=*)",
+                // Plex's online trailers are `protocol="mp4"`; without this the server refuses them (#783).
+                "add-direct-play-profile(type=videoProfile&protocol=mp4&container=*&videoCodec=*&audioCodec=*&subtitleCodec=*)",
                 "add-direct-play-profile(type=subtitleProfile&container=*&subtitleCodec=*)",
                 "add-settings(DirectPlayStreamSelection=true)"
             ].joined(separator: "+")),
@@ -2570,6 +2574,9 @@ class PlexNetworkManager: NSObject, @unchecked Sendable {
         }
         nonisolated struct LineupChannel: Codable {
             let id: String?
+            /// The grid's `channelIdentifier`, which the tune and the guide use. Usually `id`;
+            /// an XMLTV lineup can differ (#771).
+            let gridKey: String?
             let title: String?
             let callSign: String?
             let vcn: String?
@@ -2618,7 +2625,7 @@ class PlexNetworkManager: NSObject, @unchecked Sendable {
             return lineupChannels.map { channel in
                 GridMedia(
                     channelCallSign: channel.callSign,
-                    channelIdentifier: channel.id,
+                    channelIdentifier: channel.gridKey ?? channel.id,
                     channelThumb: channel.thumb,
                     // The grid's channelTitle is "<number> <name>". Same form
                     // here, so displayName strips the same thing from either.
@@ -3521,7 +3528,7 @@ class PlexNetworkManager: NSObject, @unchecked Sendable {
 
 // MARK: - URLSessionDelegate (SSL Certificate Handling)
 
-extension PlexNetworkManager: URLSessionDelegate {
+extension PlexNetworkManager: URLSessionTaskDelegate {
     /// Handle SSL certificate challenges for self-signed certificates
     nonisolated func urlSession(
         _ session: URLSession,
@@ -3529,6 +3536,13 @@ extension PlexNetworkManager: URLSessionDelegate {
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
         PlexCertificateDelegate.answer(challenge, completionHandler: completionHandler)
+    }
+
+    nonisolated func urlSession(
+        _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(PlexCertificateDelegate.redirected(request, from: response.url))
     }
 }
 

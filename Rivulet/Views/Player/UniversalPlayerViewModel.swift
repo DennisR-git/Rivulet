@@ -90,14 +90,9 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     @Published var controlsFocusActive = false
     /// The scrub bar itself holds focus (a subset of `controlsFocusActive`).
     var scrubberOwnsFocus = false
-    @Published var isScrubbing = false
-
-    /// True while iPod-style circular clickpad rotation is actively
-    /// driving the scrub (see `handleWheelScrub(by:)`). Distinct from
-    /// `isScrubbing`, which also covers swipe/click-step scrubbing — this
-    /// flag is only for the wheel-specific ring indicator in
-    /// `PlayerProgressBarView`. Cleared 0.8s after the last rotation tick,
-    /// or immediately on `commitScrub()` / `cancelScrub()`.
+    // The scrub model lives in `scrub`; these mirror it for the chrome's observers.
+    @Published private(set) var isScrubbing = false
+    /// The clickpad ring is driving the scrub (the ring indicator in `PlayerProgressBarView`).
     @Published private(set) var wheelScrubbing = false
 
     /// The tiers of the pause screen (`PauseScreenView`), by time paused:
@@ -233,7 +228,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     /// marker (Menu press): keeps the manual pill up without restarting the
     /// countdown. Reset when the active marker clears or the user seeks back.
     private var userDeclinedAutoSkip = false
-    @Published var scrubTime: TimeInterval = 0
+    @Published private(set) var scrubTime: TimeInterval = 0
 
     // MARK: - Post-Video State
     @Published var postVideoState: PostVideoState = .hidden
@@ -289,7 +284,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     private var episodesInARow = 1
     @Published var scrubThumbnail: UIImage?
     @Published private(set) var scrubSpeed: Int = 0  // -8...8 shuttle level (0 = not shuttling); see ShuttleGrammar
-    private var scrubStartTime: Date?  // When scrubbing started (for YouTube-style acceleration)
+    private let scrub = PlayerScrubSession()
     @Published private(set) var audioTracks: [MediaTrack] = []
     @Published private(set) var subtitleTracks: [MediaTrack] = []
     @Published private(set) var currentAudioTrackId: Int?
@@ -424,6 +419,207 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         subtitleHeightUnits = SubtitleAdjustments.heightUnits
     }
 
+    // MARK: - Picture Position
+
+    /// Where a letterboxed picture sits (Settings > Playback, and the player's menu).
+    @Published private(set) var picturePosition = PicturePosition.current
+    /// The playing item's black bars, measured from stills while the picture is
+    /// moved off centre. nil until measured, and when the frame has none.
+    @Published private(set) var letterbox: LetterboxReading?
+    private var letterboxTask: Task<Void, Never>?
+    /// The adjustment kept for the position in use, in stepper steps (positive is up).
+    @Published private(set) var pictureNudge = PictureNudge.steps(for: PicturePosition.current)
+    /// The position was changed from the player's controls on this item, so a slow
+    /// measurement says it is running. One started by the saved setting stays quiet.
+    private var announcesLetterboxScan = false
+    /// Moves the video surface for Picture Position. The player's container drives it,
+    /// in the same animation as the captions.
+    let videoSurfaceMover = VideoSurfaceMover()
+
+    /// Sets the position for this and every later title.
+    func setPicturePosition(_ position: PicturePosition) {
+        PicturePosition.current = position
+        picturePosition = position
+        loadPictureNudge()
+        announcesLetterboxScan = true
+        if position == .center {
+            // Nothing is moved, so nothing is measured. A reading borrowed from the
+            // season goes too, or coming back would take it for the episode's own.
+            letterboxTask?.cancel()
+            letterboxTask = nil
+            letterbox = nil
+        } else {
+            measureLetterboxIfNeeded()
+        }
+    }
+
+    /// The layout the video surface and the captions share.
+    func pictureLayout(in container: CGSize) -> PictureLayout {
+        PictureLayout.make(container: container, videoSize: videoSize, fillsScreen: fillsScreen,
+                           position: picturePosition, letterbox: letterbox, nudge: pictureNudge)
+    }
+
+    /// Whether there is a moved picture to adjust. The adjustment is kept for every
+    /// title, so it is not offered where a step would show nothing.
+    func canAdjustPicture(in container: CGSize) -> Bool {
+        PictureLayout.movesPicture(container: container, videoSize: videoSize, fillsScreen: fillsScreen,
+                                   position: picturePosition, letterbox: letterbox)
+    }
+
+    /// Steps the adjustment of the position in use and keeps it, for every title.
+    func adjustPictureNudge(bySteps steps: Int) {
+        guard picturePosition != .center else { return }
+        pictureNudge = PictureNudge.clamped(pictureNudge + steps)
+        PictureNudge.setSteps(pictureNudge, for: picturePosition)
+    }
+
+    /// The adjustment kept for the position in use.
+    private func loadPictureNudge() {
+        pictureNudge = PictureNudge.steps(for: picturePosition)
+    }
+
+    /// Where saved readings for the playing item go: its server, the item, and for one
+    /// version of it. Two servers number their items alike, so the server is in the key.
+    private var letterboxKeys: (item: String, season: String?)? {
+        switch source {
+        case .provider(let playback):
+            let ref = playback.item.ref
+            let season = playback.item.kind == .episode ? playback.item.parentRef : nil
+            return ("\(ref.providerID):\(ref.itemID)|\(playback.stream.source.id)",
+                    season.map { "\($0.providerID):season:\($0.itemID)" })
+        case .plex:
+            guard let ratingKey = metadata.ratingKey else { return nil }
+            let server = "plex@\(URL(string: serverURL)?.host ?? "")"
+            let season = metadata.type == "episode" ? metadata.parentRatingKey : nil
+            return ("\(server):\(ratingKey)|\(playingMediaID ?? "")", season.map { "\(server):season:\($0)" })
+        }
+    }
+
+    /// The measured picture for the details pane: "2.39:1", or that the frame has no
+    /// bars. nil on Center, where nothing is measured, and until the measurement is in.
+    var pictureSummary: String? {
+        guard picturePosition != .center else { return nil }
+        if let letterbox {
+            let share = letterbox.picture.upperBound - letterbox.picture.lowerBound
+            guard share > 0 else { return nil }
+            return String(format: "%.2f:1", Double(letterbox.frameAspect / share))
+        }
+        guard let key = letterboxKeys?.item, let known = LetterboxReadingStore.shared.reading(for: key),
+              known == nil else { return nil }
+        return String(localized: "Full Frame")
+    }
+
+    /// Reads the item's black bars from scrub stills (the server's, else the engine's),
+    /// once per item and only while the picture is moved. A remux codes its bars into a
+    /// 16:9 frame, so its size alone does not say where the picture is.
+    private func measureLetterboxIfNeeded() {
+        guard picturePosition != .center, letterbox == nil, letterboxTask == nil,
+              !isPlayingCinemaExtra else { return }
+        let keys = letterboxKeys
+        if let key = keys?.item, let known = LetterboxReadingStore.shared.reading(for: key) {
+            letterbox = known
+            return
+        }
+        // The server's stills (Plex's BIF, a provider's trickplay) are cheap, so the whole
+        // film is read. An engine still is a decode: without the server's, only every few
+        // are taken.
+        let times = LetterboxDetector.sampleTimes(
+            duration: duration, count: LetterboxDetector.denseSampleCount(duration: duration))
+        guard !times.isEmpty else { return }
+        // An episode starts where its season sits: a season is nearly always one shape.
+        // Its own measurement still runs, and has the last word.
+        var borrowed: LetterboxReading?
+        if let season = keys?.season, let saved = LetterboxReadingStore.shared.reading(for: season) { borrowed = saved }
+        if let borrowed { letterbox = borrowed }
+        let sparseCount = LetterboxDetector.sparseSampleCount
+        let sparseStride = max(1, (times.count + sparseCount - 1) / sparseCount)
+        let generation = itemGeneration
+        letterboxTask = Task { [weak self] in
+            // Let the start of playback have the link first.
+            try? await Task.sleep(for: .seconds(2))
+            var samples: [LetterboxDetector.Sample] = []
+            // Stills in a row the engine never gave: after two, it is not going to.
+            var misses = 0
+            // The engine stopped giving stills part-way: what was read is used for this
+            // play, and not kept as the film's answer.
+            var cutShort = false
+            // Engine stills take a while. Asked for from the controls, once one shows bars,
+            // say that the measurement is running.
+            var announced = false
+            // Whether the last still came ready from the server (Plex's BIF, a provider's
+            // trickplay). The first still is always asked for, and says.
+            var fromServer = true
+            for (index, time) in times.enumerated() {
+                // Another item, or another version of this one, is not what was being measured.
+                guard let self, !Task.isCancelled, self.itemGeneration == generation,
+                      self.letterboxKeys?.item == keys?.item else { return }
+                if index % sparseStride != 0, !fromServer { continue }
+                var image: CGImage?
+                (image, fromServer) = await self.scrubStill(at: time)
+                // The engine gives no still while playback needs the link (always at the
+                // start): wait and ask again, and leave the link alone between stills.
+                if !fromServer {
+                    var waits = 0
+                    while image == nil, waits < 5, misses < 2 {
+                        try? await Task.sleep(for: .seconds(2))
+                        guard !Task.isCancelled, self.itemGeneration == generation else { return }
+                        (image, fromServer) = await self.scrubStill(at: time)
+                        if fromServer { break }
+                        waits += 1
+                    }
+                    misses = image == nil ? misses + 1 : 0
+                    if misses >= 2 { cutShort = true }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+                guard let image else { continue }
+                // The decode and the row scan stay off the main actor: a film's server
+                // stills are a few hundred of them back to back.
+                guard let sample = await Task.detached(priority: .utility, operation: {
+                    LetterboxDetector.sample(image)
+                }).value else { continue }
+                samples.append(sample)
+                if !announced, LetterboxDetector.announcesMeasuring(
+                    sample: sample, videoSize: self.videoSize, fromServer: fromServer,
+                    askedInPlayer: self.announcesLetterboxScan, borrowed: borrowed != nil) {
+                    announced = true
+                    self.showCompatibilityNotice(
+                        PlaybackNotice(title: String(localized: "Measuring for Picture Position"),
+                                       symbol: "arrow.up.and.down.square"), for: 6)
+                }
+            }
+            guard let self, !Task.isCancelled, self.itemGeneration == generation,
+                  self.letterboxKeys?.item == keys?.item else { return }
+            self.letterboxTask = nil
+            let reading: LetterboxReading?
+            switch LetterboxDetector.outcome(from: samples) {
+            case .unreadable:
+                // Not an answer: an episode keeps its season's place, and the next play
+                // measures again.
+                if announced {
+                    self.showCompatibilityNotice(
+                        PlaybackNotice(title: String(localized: "Couldn't Measure Picture"),
+                                       symbol: "arrow.up.and.down.square"))
+                }
+                return
+            case .fullFrame: reading = nil
+            case .bars(let found): reading = found
+            }
+            if !cutShort, let keys {
+                LetterboxReadingStore.shared.save(reading, for: keys.item)
+                if let season = keys.season { LetterboxReadingStore.shared.saveSeason(reading, for: season) }
+            }
+            self.letterbox = reading
+        }
+    }
+
+    private func resetLetterbox() {
+        letterboxTask?.cancel()
+        letterboxTask = nil
+        letterbox = nil
+        announcesLetterboxScan = false
+        loadPictureNudge()
+    }
+
     /// Current subtitle delay in seconds; positive = subtitles appear later.
     var subtitleDelaySeconds: Double { aetherSubtitleModel.delaySeconds }
 
@@ -463,7 +659,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     /// Bumped when `metadata` swaps to a different item (not on in-place field
     /// fills). UI caching per-item state observes this, since `metadata` is not published.
     @Published private(set) var itemGeneration = 0 {
-        didSet { timeline.begin(); serverEndedPlayback = false }
+        didSet { timeline.begin(); serverEndedPlayback = false; resetLetterbox() }
     }
     var title: String { metadata.title ?? String(localized: "Unknown") }
     var subtitle: String? {
@@ -497,7 +693,6 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     private var controlsTimer: Timer?
     /// AVKit hides its controls 8s after the last press or focus move.
     private let controlsHideDelay: TimeInterval = 8
-    private var scrubTimer: Timer?
     /// Holds the rail at a seek's target until the picture lands there. Fed by
     /// Aether's `seekEvents`; inert on the hls route, whose AVPlayer seek
     /// completion already means landed.
@@ -508,8 +703,6 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     /// Bumped by every seek, so only the newest relative seek clears the
     /// in-flight target (two targets can be EQUAL when both clamp to an end).
     private var seekGeneration = 0
-    private var wheelScrubbingTimer: Timer?
-    private let wheelScrubbingIdleDelay: TimeInterval = 0.8
     private var appBecameActiveObserver: Any?
     private var appBackgroundObserver: Any?
     private var appResignActiveObserver: Any?
@@ -518,7 +711,6 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     /// has to be stored to be removable.
     private var itemDidPlayToEndObserver: Any?
     private var pausedDueToAppInactive: Bool = false
-    private let scrubUpdateInterval: TimeInterval = 0.1  // 100ms updates for smooth scrubbing
     private var seekIndicatorTimer: Timer?
     private var pausedPosterTimers: [Timer] = []
     private static let pauseScreenSchedule: [(delay: TimeInterval, tier: PausePresentation)] =
@@ -838,9 +1030,22 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
 
         DiagLog.notice(.playback, "Selected: DV=\(hasDolbyVision) profile=\(dvProfile ?? -1) container=\(container) airPlay=\(isAirPlayRoute)")
 
+        bindScrubSession()
         setupPlayer()
 
         addPlaybackSelectionBreadcrumb(reason: "init")
+    }
+
+    private func bindScrubSession() {
+        scrub.range = { [weak self] in 0...max(0, self?.duration ?? 0) }
+        scrub.position = { [weak self] in self?.currentTime ?? 0 }
+        scrub.holdsWheel = { RemoteInputHandler.isRingJogging }
+        scrub.onBegan = { [weak self] in self?.controlsTimer?.invalidate() }
+        scrub.onScrubTimeChanged = { [weak self] in self?.loadThumbnail(for: $0) }
+        scrub.$isScrubbing.assign(to: &$isScrubbing)
+        scrub.$scrubTime.assign(to: &$scrubTime)
+        scrub.$scrubSpeed.assign(to: &$scrubSpeed)
+        scrub.$wheelScrubbing.assign(to: &$wheelScrubbing)
     }
 
     /// Play any `MediaProvider` item. The chrome reads a display-only
@@ -1254,12 +1459,13 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
 
     static let generatedSubtitlesFallbackKey = "generatedSubtitlesFallback"
 
-    /// Settings → Generated Subtitles: subtitles set to Always, no track in that language, English or unlabeled audio.
+    /// Settings → Generated Subtitles: subtitles set to Always, no track that could be in that language, English or unlabeled audio.
     private func fallBackToGeneratedSubtitles() {
         guard SettingsStore.bool(Self.generatedSubtitlesFallbackKey, default: false),
               offersGeneratedSubtitles, currentSubtitleTrackId == nil, !subtitlesPickedOff,
-              case .track(_, false, _, _) = TrackIntentStore.effectiveSubtitleIntent,
-              playingAudioLanguage.map({ TrackLanguage.normalize($0) == "eng" }) ?? true else { return }
+              TrackIntentResolver.allowsGeneratedSubtitles(intent: TrackIntentStore.effectiveSubtitleIntent,
+                                                           tracks: subtitleTracks, audioLanguage: playingAudioLanguage)
+        else { return }
         if case .off = carriedSubtitleSelection { return }
         selectSubtitleTrackWithoutSaving(id: Self.generatedSubtitleId)
     }
@@ -1399,6 +1605,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
 
         // Sticky per-item subtitle delay (OSD stepper).
         loadStoredSubtitleDelay()
+        loadPictureNudge()
 
         // A provider item plays the stream its provider resolved. Returns
         // before the Plex metadata fetch and ContentRouter, both of which
@@ -1413,6 +1620,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         if metadata.Media == nil || metadata.Media?.isEmpty == true {
             await fetchFullMetadataIfNeeded()
         }
+        await checkVersionFilesIfNeeded()
 
         await decideStreamPlan()
 
@@ -2077,6 +2285,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             }
             updateTrackLists()
             preloadThumbnails()
+            measureLetterboxIfNeeded()
             startControlsHideTimer()
         } catch {
             guard stops == stopCount, generation == itemGeneration,
@@ -2838,7 +3047,11 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] duration in
-                if duration.isFinite, duration > 0 { self?.duration = duration }
+                guard let self, duration.isFinite, duration > 0 else { return }
+                let known = self.duration > 0
+                self.duration = duration
+                // An item whose metadata had no duration could not be measured at its start.
+                if !known, self.isPlaying { self.measureLetterboxIfNeeded() }
             }
             .store(in: &aetherCancellables)
     }
@@ -3172,17 +3385,22 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
 
     /// A still for a chapter the server has no thumb for: the BIF frame, else an engine decode.
     func chapterStill(at time: TimeInterval) async -> UIImage? {
+        await scrubStill(at: time).image.map { UIImage(cgImage: $0) }
+    }
+
+    /// A still of the item at `time`, and whether the server had it ready (a Plex BIF
+    /// frame, a provider's trickplay tile) rather than the engine decoding it.
+    private func scrubStill(at time: TimeInterval) async -> (image: CGImage?, fromServer: Bool) {
         if case .provider(let playback) = source,
            let still = await providerScrubPreviews.image(at: time, for: playback) {
-            return UIImage(cgImage: still)
+            return (still, true)
         }
         if currentScrubThumbnailSource == .server, let partId = metadata.Media?.first?.Part?.first?.id,
            let image = await PlexThumbnailService.shared.getThumbnail(
                partId: partId, time: time, serverURL: serverURL, authToken: authToken) {
-            return UIImage(cgImage: image)
+            return (image, true)
         }
-        guard let frame = await aetherPlayer?.scrubFrame(atSeconds: time, maxWidth: 640) else { return nil }
-        return UIImage(cgImage: frame)
+        return (await aetherPlayer?.scrubFrame(atSeconds: time, maxWidth: 640), false)
     }
 
     /// Build navigation markers from Plex chapters (preferred) or intro/credits markers (fallback).
@@ -4159,6 +4377,9 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         }
         plexStopDelivery?.allowsReplay = false
         stopCount += 1
+        // A stopped item is not measured: the stills would be fetched for nobody.
+        letterboxTask?.cancel()
+        letterboxTask = nil
         countdownTimer?.invalidate()
         countdownTimer = nil
         countdownSeconds = 0
@@ -4217,9 +4438,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         stopOutgoingTranscode()
 
         controlsTimer?.invalidate()
-        wheelScrubbingTimer?.invalidate()
-        wheelScrubbingTimer = nil
-        wheelScrubbing = false
+        scrub.stopWheel()
         // The pause screen comes down through its one path (`pausePresentation`
         // back to `.frame`), so the container restores the picture and stops the
         // screen's timers however the player is left.
@@ -4646,193 +4865,55 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     /// - Parameter forward: true for forward, false for backward
     func scrubInDirection(forward: Bool) {
         hidePausedPoster()
-
-        let speedBefore = scrubSpeed
-        let newSpeed = ShuttleGrammar.step(current: isScrubbing ? scrubSpeed : 0, clickForward: forward)
-        if newSpeed == 0 {
-            cancelScrub()
-            return
-        }
-
-        if !isScrubbing {
-            // Start scrubbing
-            isScrubbing = true
-            scrubTime = currentTime
-            controlsTimer?.invalidate()
-            loadThumbnail(for: scrubTime)
-        }
-        // Restart the shuttle timer on any 0 -> nonzero transition, not just
-        // fresh-entry. A wheel tick mid-shuttle can zero scrubSpeed and stop
-        // the timer while leaving isScrubbing true; without this, a later
-        // hold re-enters shuttle with a live badge but a frozen playhead.
-        // startScrubTimer() invalidates before rescheduling, so calling it
-        // when already running is safe.
-        if speedBefore == 0 && newSpeed != 0 {
-            startScrubTimer()
-        }
-        scrubSpeed = newSpeed
-
-        // Immediate jump on each press
-        let jumpAmount: TimeInterval = forward ? 10 : -10
-        scrubTime = max(0, min(duration, scrubTime + jumpAmount))
-        loadThumbnail(for: scrubTime)
+        if !scrub.shuttle(forward: forward) { cancelScrub() }
     }
 
     func startScrubbing() {
-        isScrubbing = true
-        scrubTime = currentTime
-        scrubSpeed = 0
-        controlsTimer?.invalidate()
-        loadThumbnail(for: scrubTime)
+        scrub.start()
     }
 
     /// Start swipe-based scrubbing (proportional, no speed acceleration)
     func startSwipeScrubbing() {
         hidePausedPoster()
-        isScrubbing = true
-        scrubTime = currentTime
-        scrubSpeed = 0  // No direction-based speed for swipe scrubbing
-        scrubStartTime = nil  // No time-based acceleration for swipe
-        controlsTimer?.invalidate()
-        loadThumbnail(for: scrubTime)
+        scrub.start()
     }
 
     /// Update scrub position by a relative amount (for swipe gestures)
     /// - Parameter seconds: Amount to seek (positive = forward, negative = backward)
     func updateSwipeScrubPosition(by seconds: TimeInterval) {
-        if !isScrubbing {
-            startSwipeScrubbing()
-        } else if scrubSpeed != 0 {
-            // A swipe mid-shuttle takes over from the shuttle, as a wheel tick
-            // does (`handleWheelScrub`), so the playhead stops where the finger
-            // stops instead of the timer carrying it on.
-            stopScrubTimer()
-            scrubSpeed = 0
-            scrubStartTime = nil
-        }
-        scrubTime = max(0, min(duration, scrubTime + seconds))
-        loadThumbnail(for: scrubTime)
+        if !scrub.isScrubbing { hidePausedPoster() }
+        scrub.swipe(by: seconds)
     }
 
     /// Clickpad-ring rotation scrub; `seekDelta` is already converted from the rotation.
     func handleWheelScrub(by seekDelta: TimeInterval) {
-        if !isScrubbing {
-            hidePausedPoster()
-            isScrubbing = true
-            scrubTime = currentTime
-            scrubSpeed = 0
-            scrubStartTime = nil  // No time-based acceleration for wheel
-            controlsTimer?.invalidate()
-        } else if scrubSpeed != 0 {
-            // A wheel tick arrived mid-shuttle. Cancel the timer-driven shuttle
-            // and hand control to the wheel delta alone, same as
-            // startSwipeScrubbing neutralizes speed for passive scrub.
-            stopScrubTimer()
-            scrubSpeed = 0
-            scrubStartTime = nil
-        }
-
-        scrubTime = max(0, min(duration, scrubTime + seekDelta))
-        loadThumbnail(for: scrubTime)
-
-        wheelScrubbing = true
-        startWheelScrubbingIdleTimer()
-    }
-
-    /// Resets the 0.8s idle timer that clears `wheelScrubbing` after
-    /// rotation ticks stop arriving. A single Timer is reused (reset on
-    /// each call) rather than accumulating one per rotation event.
-    private func startWheelScrubbingIdleTimer() {
-        wheelScrubbingTimer?.invalidate()
-        wheelScrubbingTimer = Timer.scheduledTimer(withTimeInterval: wheelScrubbingIdleDelay, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                // A finger resting on the ring keeps it up, as AVKit's does.
-                if RemoteInputHandler.isRingJogging { self?.startWheelScrubbingIdleTimer(); return }
-                self?.wheelScrubbing = false
-            }
-        }
-    }
-
-    private func stopWheelScrubbingTimer() {
-        wheelScrubbingTimer?.invalidate()
-        wheelScrubbingTimer = nil
-        wheelScrubbing = false
+        if !scrub.isScrubbing { hidePausedPoster() }
+        scrub.wheel(by: seekDelta)
     }
 
     func updateScrubPosition(_ time: TimeInterval) {
-        scrubTime = max(0, min(duration, time))
-        loadThumbnail(for: scrubTime)
+        scrub.jump(to: time)
     }
 
     func scrubRelative(by seconds: TimeInterval) {
-        if !isScrubbing {
-            startScrubbing()
-        }
-        scrubTime = max(0, min(duration, scrubTime + seconds))
-        loadThumbnail(for: scrubTime)
+        scrub.step(by: seconds)
     }
 
     func commitScrub() async {
-        stopScrubTimer()
-        stopWheelScrubbingTimer()
-        if isScrubbing {
+        if let target = scrub.commitTarget() {
             endReplayWindow(reason: "scrub")
-            await seek(to: scrubTime)
-            isScrubbing = false
-            scrubSpeed = 0
-            scrubStartTime = nil
+            await seek(to: target)
+            scrub.finish()
             scrubThumbnail = nil
             cancelEngineThumbnail()
         }
     }
 
     func cancelScrub() {
-        stopScrubTimer()
-        stopWheelScrubbingTimer()
-        isScrubbing = false
-        scrubSpeed = 0
-        scrubStartTime = nil
-        scrubTime = currentTime
+        scrub.cancel()
         scrubThumbnail = nil
         cancelEngineThumbnail()
         startControlsHideTimer()
-    }
-
-    private func startScrubTimer() {
-        scrubTimer?.invalidate()
-        scrubTimer = Timer.scheduledTimer(withTimeInterval: scrubUpdateInterval, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            Task { @MainActor [weak self] in
-                self?.updateScrubFromTimer()
-            }
-        }
-    }
-
-    private func stopScrubTimer() {
-        scrubTimer?.invalidate()
-        scrubTimer = nil
-    }
-
-    private func updateScrubFromTimer() {
-        guard isScrubbing, scrubSpeed != 0 else { return }
-
-        let direction: TimeInterval = scrubSpeed > 0 ? 1 : -1
-        // ShuttleGrammar.rate(forLevel:) is content-seconds per REAL-second;
-        // scale by the timer's actual firing interval to get the per-tick advance.
-        let secondsPerSecond = ShuttleGrammar.rate(forLevel: scrubSpeed)
-        let secondsPerTick = secondsPerSecond * scrubUpdateInterval
-
-        let newTime = scrubTime + (secondsPerTick * direction)
-        scrubTime = max(0, min(duration, newTime))
-
-        // Stop at boundaries
-        if scrubTime <= 0 || scrubTime >= duration {
-            scrubSpeed = 0
-            scrubStartTime = nil
-            stopScrubTimer()
-        }
-
-        loadThumbnail(for: scrubTime)
     }
 
     static func scrubThumbnailSource(hasServerThumbnails: Bool) -> ScrubThumbnailSource {
@@ -4924,8 +5005,7 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         let forward = scrubSpeed >= 0
         guard let target = ChapterNavigator.snapTarget(
             from: scrubTime, chapterStarts: chapterStartTimes, forward: forward) else { return }
-        scrubTime = min(max(0, target), duration)
-        loadThumbnail(for: scrubTime)
+        scrub.jump(to: target)
     }
 
     /// Preload thumbnails when playback starts
@@ -5878,8 +5958,11 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
     private func applyVersion(_ choice: VersionChoice, to media: [PlexMedia]?, capKbps: Int? = nil) {
         guard let media, !media.isEmpty else { return }
         let selection = VersionRanking.select(choice, in: media, capKbps: capKbps)
+        let playing = playingMediaID
         metadata.Media = selection.media
         playingMediaID = selection.media.first.map { "\($0.id)" }
+        // Another version is another file, with its own bars: its start measures it.
+        if let playing, playing != playingMediaID { resetLetterbox() }
         playingMediaServerIndex = selection.serverIndex
     }
 
@@ -5954,7 +6037,8 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         guard let imdbID = await showIMDBID() else { return }
 
         let generation = itemGeneration
-        let backup = await IntroDBClient().markers(imdbID: imdbID, season: season, episode: episode)
+        let backup = await IntroDBClient().markers(imdbID: imdbID, season: season, episode: episode,
+                                                   duration: metadata.duration.map { TimeInterval($0) / 1000 })
         guard generation == itemGeneration else { return }  // item swapped mid-fetch
 
         let extras = backup.filter { marker in
@@ -6137,6 +6221,16 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
                 await preloadNextEpisode()
             }
         }
+    }
+
+    /// Hub metadata lists every version but not `checkFiles`, so a version whose file is gone
+    /// looks playable and can be picked (#645). Re-picks from full metadata when it matters.
+    private func checkVersionFilesIfNeeded() async {
+        guard case .plex = source, let ratingKey = metadata.ratingKey,
+              let media = metadata.Media, media.count > 1,
+              !media.contains(where: { $0.Part?.contains { $0.exists != nil } == true }),
+              let full = try? await plexMetadataFetch(serverURL, authToken, ratingKey) else { return }
+        applyVersion(baseVersionChoice, to: full.Media)
     }
 
     /// Fetch full metadata if parent keys or Media info are missing (e.g., from Continue Watching)
@@ -7486,8 +7580,6 @@ final class UniversalPlayerViewModel: ObservableObject, WatchTogetherPlayer {
         }
 
         controlsTimer?.invalidate()
-        scrubTimer?.invalidate()
-        wheelScrubbingTimer?.invalidate()
         countdownTimer?.invalidate()
         seekIndicatorTimer?.invalidate()
         skipCountdownTimer?.invalidate()
@@ -7522,16 +7614,6 @@ extension Notification.Name {
     /// Posted when player requests navigation to a specific content item
     /// userInfo contains: "ratingKey" (String), "type" (String: "show", "season", "movie")
     static let navigateToContent = Notification.Name("navigateToContent")
-
-    /// Posted when Plex data needs to be refreshed (e.g., after playback ends)
-    /// Views showing Plex content should refresh their data when receiving this
-    static let plexDataNeedsRefresh = Notification.Name("plexDataNeedsRefresh")
-
-    /// Posted when video playback starts (pauses hub polling)
-    static let plexPlaybackStarted = Notification.Name("plexPlaybackStarted")
-
-    /// Posted when video playback stops (resumes hub polling)
-    static let plexPlaybackStopped = Notification.Name("plexPlaybackStopped")
 }
 
 /// The server's decision refused the file while Aether was still opening it.
