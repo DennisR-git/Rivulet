@@ -18,7 +18,7 @@ import Foundation
 @MainActor
 enum AudioLanguageGate {
     static let enabledKey = "onlyPreferredAudioLanguage"
-    static let storageKey = "audioLanguageGate.answers"
+    static let storageKey = "audioLanguageGate.answers.v2"  // v1 held shows wrongly kept
     /// An answer older than this is asked again, behind the list that used it.
     static let lifetime: TimeInterval = 30 * 60
     /// An answer older than this is dropped, so titles long gone from every list do not pile up.
@@ -88,6 +88,7 @@ enum AudioLanguageGate {
     }
 
     private static func stored() -> [String: Answer] {
+        UserDefaults.standard.removeObject(forKey: "audioLanguageGate.answers")
         guard let data = UserDefaults.standard.data(forKey: storageKey),
               let answers = try? JSONDecoder().decode([String: Answer].self, from: data) else { return [:] }
         return answers
