@@ -5,7 +5,8 @@ import Foundation
 extension JellyfinProvider {
 
     /// Movies and episodes: their audio tracks, 50 per request. Shows: their next unwatched episode
-    /// (`Shows/NextUp`), six at a time.
+    /// (`Shows/NextUp`), six at a time; a show NextUp leaves out (never started, or all watched)
+    /// is judged by its first regular episode.
     func audioLanguageAvailability(_ language: String, for items: [MediaItem]) async -> [MediaItemRef: Bool] {
         let fields = URLQueryItem(name: "fields", value: "MediaSources")
         @Sendable func answer(_ dto: JFItem) -> Bool? {
@@ -37,7 +38,14 @@ extension JellyfinProvider {
                     let limit = URLQueryItem(name: "limit", value: "1")
                     guard let result: JFQueryResult = try? await client.get("Shows/NextUp", [series, limit, fields])
                     else { return (show.ref, nil) }
-                    guard let episode = result.items?.first else { return (show.ref, true) }
+                    if let episode = result.items?.first { return (show.ref, answer(episode)) }
+                    // NextUp can be empty for a series never started: read its first episodes instead.
+                    let first = URLQueryItem(name: "limit", value: "5")
+                    guard let all: JFQueryResult = try? await client.get("Shows/\(show.ref.itemID)/Episodes", [first, fields])
+                    else { return (show.ref, nil) }
+                    let episodes = all.items ?? []
+                    guard let episode = episodes.first(where: { $0.parentIndexNumber != 0 }) ?? episodes.first
+                    else { return (show.ref, nil) }
                     return (show.ref, answer(episode))
                 }
             }

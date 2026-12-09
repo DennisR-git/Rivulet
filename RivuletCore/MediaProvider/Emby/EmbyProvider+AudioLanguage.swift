@@ -5,7 +5,8 @@ import Foundation
 extension EmbyProvider {
 
     /// Movies and episodes: their audio tracks, 50 per request. Shows: their next unwatched episode
-    /// (`Shows/NextUp`), six at a time.
+    /// (`Shows/NextUp`), six at a time; a show NextUp leaves out (never started, or all watched)
+    /// is judged by its first regular episode.
     func audioLanguageAvailability(_ language: String, for items: [MediaItem]) async -> [MediaItemRef: Bool] {
         let user = URLQueryItem(name: "UserId", value: userID)
         let fields = URLQueryItem(name: "Fields", value: "MediaSources")
@@ -40,7 +41,15 @@ extension EmbyProvider {
                     let limit = URLQueryItem(name: "Limit", value: "1")
                     guard let result: EmbyQueryResult = try? await client.get("Shows/NextUp", [user, series, limit, fields])
                     else { return (show.ref, nil) }
-                    guard let episode = result.items?.first else { return (show.ref, true) }
+                    if let episode = result.items?.first { return (show.ref, answer(episode)) }
+                    // NextUp is empty for a series never started: read its first episodes instead.
+                    let first = URLQueryItem(name: "Limit", value: "5")
+                    guard let all: EmbyQueryResult = try? await client.get("Shows/\(show.ref.itemID)/Episodes",
+                                                                           [user, first, fields])
+                    else { return (show.ref, nil) }
+                    let episodes = (all.items ?? []).filter { $0.locationType != "Virtual" }
+                    guard let episode = episodes.first(where: { $0.parentIndexNumber != 0 }) ?? episodes.first
+                    else { return (show.ref, nil) }
                     return (show.ref, answer(episode))
                 }
             }
